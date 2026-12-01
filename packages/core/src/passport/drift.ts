@@ -1156,6 +1156,106 @@ export function comparePassportsWithRecovery(
   );
 }
 
+function mcpSkillsChanges(
+  before: AgentPassport,
+  after: AgentPassport,
+): ChangeEvent[] {
+  const a = before.mcpSkills,
+    b = after.mcpSkills;
+  if (!a) return [];
+  if (!b)
+    return [
+      event(
+        'MCP_SKILLS_UNAVAILABLE',
+        'indeterminate',
+        'mcpSkills',
+        'inventory',
+        'mcpSkills.inventory',
+        'MCP_SKILLS_UNAVAILABLE',
+        a.status,
+        null,
+      ),
+    ];
+  const changes: ChangeEvent[] = [];
+  const add = (
+    code: string,
+    classification: ChangeClassification,
+    id: string,
+    old: unknown,
+    next: unknown,
+  ) =>
+    changes.push(
+      event(
+        code,
+        classification,
+        'mcpSkills',
+        id,
+        `mcpSkills.${id}`,
+        code,
+        old,
+        next,
+      ),
+    );
+  const endpointsComplete = before.endpoints
+    .filter(
+      (e) =>
+        e.protocol === 'mcp' &&
+        ['valid', 'truncated'].includes(e.observationStatus),
+    )
+    .every((e) =>
+      after.endpoints.some(
+        (n) =>
+          n.id === e.id && ['valid', 'truncated'].includes(n.observationStatus),
+      ),
+    );
+  if (
+    !a.complete ||
+    !b.complete ||
+    !endpointsComplete ||
+    !['complete', 'dynamic'].includes(a.status) ||
+    !['complete', 'dynamic'].includes(b.status) ||
+    !b.declared ||
+    (a.skills.length > 0 && b.skills.length === 0)
+  ) {
+    if (a.declared || b.declared)
+      add(
+        'MCP_SKILLS_UNAVAILABLE',
+        'indeterminate',
+        'inventory',
+        a.status,
+        b.status,
+      );
+    return changes;
+  }
+  const key = (s: NonNullable<AgentPassport['mcpSkills']>['skills'][number]) =>
+    JSON.stringify([s.server, s.uri]);
+  for (const old of a.skills) {
+    const next = b.skills.find((s) => key(s) === key(old));
+    if (!next)
+      add(
+        'MCP_SKILL_REMOVED',
+        'indeterminate',
+        key(old),
+        old.fingerprint,
+        null,
+      );
+    else if (next.fingerprint !== old.fingerprint)
+      add(
+        next.manifest === 'dynamic' && old.manifest !== 'dynamic'
+          ? 'MCP_SKILL_DYNAMIC'
+          : 'MCP_SKILL_CHANGED',
+        'indeterminate',
+        key(old),
+        old.fingerprint,
+        next.fingerprint,
+      );
+  }
+  for (const next of b.skills)
+    if (!a.skills.some((s) => key(s) === key(next)))
+      add('MCP_SKILL_ADDED', 'non_breaking', key(next), null, next.fingerprint);
+  return changes;
+}
+
 function mcpEventsChanges(
   before: AgentPassport,
   after: AgentPassport,
@@ -1585,6 +1685,7 @@ export function comparePassports(
   const changes: ChangeEvent[] = [
     ...commerceChanges(previous, current),
     ...mcpEventsChanges(previous, current),
+    ...mcpSkillsChanges(previous, current),
   ];
   if (
     previous.ucpObservation === 'valid' &&

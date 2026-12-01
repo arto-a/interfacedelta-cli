@@ -19,6 +19,41 @@
     "fingerprints"
   ],
   "properties": {
+    "commerceHttp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "method",
+        "status"
+      ],
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "HEAD"
+          ]
+        },
+        "httpStatus": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 599
+        },
+        "status": {
+          "enum": [
+            "responded",
+            "blocked",
+            "unreachable",
+            "policy_limited"
+          ]
+        }
+      }
+    },
     "protocolDeclarations": {
       "type": "object",
       "required": [
@@ -442,6 +477,130 @@
     },
     "acpObservation": {
       "type": "string"
+    },
+    "mcpSkills": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": "mcp-skills-v1"
+        },
+        "declared": {
+          "type": "boolean"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "complete",
+            "dynamic",
+            "unavailable",
+            "unsupported",
+            "auth_required",
+            "malformed",
+            "truncated",
+            "not_declared"
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "server": {
+                "type": "string",
+                "maxLength": 2048
+              },
+              "uri": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+              },
+              "frontmatterSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "manifest": {
+                "anyOf": [
+                  {
+                    "const": "dynamic"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "files": { "type": "integer", "minimum": 0 },
+                      "bytes": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+                      "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+                    },
+                    "required": ["files", "bytes", "sha256"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "fingerprint": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "server",
+              "uri",
+              "name",
+              "frontmatterSha256",
+              "manifest",
+              "fingerprint"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 400
+        },
+        "inventoryFingerprint": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "version",
+        "declared",
+        "complete",
+        "status",
+        "skills",
+        "inventoryFingerprint"
+      ],
+      "additionalProperties": false
+    },
+    "mcpExtensions": {
+      "type": "object",
+      "properties": {
+        "extensionsWithheld": { "type": "integer", "minimum": 0 },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "maxItems": 32
+        },
+        "tasksDeclared": {
+          "type": "boolean"
+        },
+        "malformedDeclaration": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "keys",
+        "tasksDeclared",
+        "malformedDeclaration"
+      ],
+      "additionalProperties": false
     },
     "mcpEvents": {
       "type": "object",

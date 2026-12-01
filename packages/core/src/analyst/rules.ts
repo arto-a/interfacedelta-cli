@@ -40,6 +40,11 @@ export type RuleEvent = {
  * drift.ts emits a code missing here, so the table cannot fall behind it.
  */
 export const COMPATIBILITY_CODES = [
+  'MCP_SKILL_ADDED',
+  'MCP_SKILL_REMOVED',
+  'MCP_SKILL_CHANGED',
+  'MCP_SKILL_DYNAMIC',
+  'MCP_SKILLS_UNAVAILABLE',
   'MCP_EVENTS_DECLARED',
   'MCP_EVENT_ADDED',
   'MCP_EVENT_REMOVED',
@@ -254,6 +259,9 @@ const PAYMENT = set(
   'OPENAPI_PAYMENT_DECLARATION_CHANGED',
 );
 const REOBSERVE = set(
+  // A bounded Skills listing can omit a skill without proving its removal.
+  'MCP_SKILL_REMOVED',
+  'MCP_SKILLS_UNAVAILABLE',
   'MCP_EVENTS_INCOMPLETE',
   'INVENTORY_COMPARISON_INDETERMINATE',
   'ENDPOINT_OBSERVATION_FAILED',
@@ -263,6 +271,7 @@ const REOBSERVE = set(
   'WEBMCP_DECLARATIONS_NOT_OBSERVED',
 );
 const ADDITIONS = set(
+  'MCP_SKILL_ADDED',
   'MCP_EVENTS_DECLARED',
   'MCP_EVENT_ADDED',
   'MCP_EVENTS_MODE_ADDED',

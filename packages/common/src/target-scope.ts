@@ -97,13 +97,63 @@ export const documentTargetScopeSchema = z
   })
   .strict();
 export type DocumentTargetScope = z.infer<typeof documentTargetScopeSchema>;
+/** Public, read-only commerce observations are isolated from protocol scans. */
+export const COMMERCE_TARGET_SCOPE_VERSION = 'target-scope-v4' as const;
+export const commerceEndpointSchema = z
+  .object({
+    url: z
+      .string()
+      .max(2048)
+      .refine((value) => {
+        try {
+          const url = parsePublicHttpsEndpoint(value);
+          return (
+            !url.search &&
+            !url.hash &&
+            new TextEncoder().encode(value).length <= 2048 &&
+            !monitoredPageCredentialReason(decodeURIComponent(url.pathname))
+          );
+        } catch {
+          return false;
+        }
+      }, 'Commerce URLs must be public HTTPS without credentials, queries or fragments.')
+      .transform((value) => parsePublicHttpsEndpoint(value).href),
+    method: z.string().regex(/^[A-Z]{1,20}$/),
+  })
+  .strict();
+export const commerceTargetScopeSchema = z
+  .object({
+    scopeVersion: z.literal(COMMERCE_TARGET_SCOPE_VERSION),
+    origin: z.string().url(),
+    explicitMcpEndpoint: z.null(),
+    commerceEndpoint: commerceEndpointSchema,
+  })
+  .strict();
+export type CommerceTargetScope = z.infer<typeof commerceTargetScopeSchema>;
+export function createCommerceTargetScope(
+  url: string,
+  method = 'UNKNOWN',
+): CommerceTargetScope {
+  return commerceTargetScopeSchema.parse({
+    scopeVersion: COMMERCE_TARGET_SCOPE_VERSION,
+    origin: parsePublicHttpsOrigin(url).origin,
+    explicitMcpEndpoint: null,
+    commerceEndpoint: { url, method },
+  });
+}
+export const scopeCommerceEndpoint = (scope: MonitoredTargetScope) =>
+  scope.scopeVersion === COMMERCE_TARGET_SCOPE_VERSION
+    ? scope.commerceEndpoint
+    : null;
+
 export type MonitoredTargetScope =
-  TargetScope | PageTargetScope | DocumentTargetScope;
+  TargetScope | PageTargetScope | DocumentTargetScope | CommerceTargetScope;
 
 export const monitoredTargetScopeSchema = z.discriminatedUnion('scopeVersion', [
   targetScopeSchema,
   pageTargetScopeSchema,
   documentTargetScopeSchema,
+  commerceTargetScopeSchema,
 ]);
 
 export function createTargetScope(
@@ -192,24 +242,31 @@ export function monitoredPageUrl(scope: MonitoredTargetScope): URL | null {
 export function targetKey(scope: MonitoredTargetScope): string {
   const value = monitoredTargetScopeSchema.parse(scope);
   return `sha256:${canonicalSha256(
-    value.scopeVersion === DOCUMENT_TARGET_SCOPE_VERSION
+    value.scopeVersion === COMMERCE_TARGET_SCOPE_VERSION
       ? {
           scopeVersion: value.scopeVersion,
           origin: value.origin,
-          explicitMcpEndpoint: value.explicitMcpEndpoint,
-          monitoredDocument: value.monitoredDocument,
+          explicitMcpEndpoint: null,
+          commerceEndpoint: value.commerceEndpoint,
         }
-      : value.scopeVersion === PAGE_TARGET_SCOPE_VERSION
+      : value.scopeVersion === DOCUMENT_TARGET_SCOPE_VERSION
         ? {
             scopeVersion: value.scopeVersion,
             origin: value.origin,
             explicitMcpEndpoint: value.explicitMcpEndpoint,
-            monitoredPage: value.monitoredPage,
+            monitoredDocument: value.monitoredDocument,
           }
-        : {
-            scopeVersion: value.scopeVersion,
-            origin: value.origin,
-            explicitMcpEndpoint: value.explicitMcpEndpoint,
-          },
+        : value.scopeVersion === PAGE_TARGET_SCOPE_VERSION
+          ? {
+              scopeVersion: value.scopeVersion,
+              origin: value.origin,
+              explicitMcpEndpoint: value.explicitMcpEndpoint,
+              monitoredPage: value.monitoredPage,
+            }
+          : {
+              scopeVersion: value.scopeVersion,
+              origin: value.origin,
+              explicitMcpEndpoint: value.explicitMcpEndpoint,
+            },
   )}`;
 }

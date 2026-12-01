@@ -1,11 +1,11 @@
 {
   "name": "@interfacedelta/common",
   "private": true,
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "exports": {
-    "./outbound-policy": "./src/outbound-policy.ts",
     "./canonical-json": "./src/canonical-json.ts",
+    "./outbound-policy": "./src/outbound-policy.ts",
     "./display-text": "./src/display-text.ts",
     "./monitored-page-privacy": "./src/monitored-page-privacy.ts",
     "./target-scope": "./src/target-scope.ts"

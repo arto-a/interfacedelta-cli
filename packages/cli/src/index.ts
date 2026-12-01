@@ -26,12 +26,13 @@ export {
   DEFAULT_LIKELY_USES_LIMITS,
   matchesWholeIdentifier,
   scanLikelyUses,
+  validateScanRoot,
   type LikelyUse,
   type ChangeLikelyUses,
   type LikelyUsesReport,
   type LikelyUsesLimits,
 } from './likely-uses';
-export { readJsonFile, writeAtomic } from './io';
+export { readJsonFile, writeAtomic, assertNoSymlinkAncestors } from './io';
 export * from './sanitize';
 export * from './sarif';
 export { redact, registerSecret } from './secrets';

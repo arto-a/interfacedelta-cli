@@ -202,7 +202,7 @@ export type Inspector = (
   /** Sent as a bearer token to `mcpEndpoint` only. */
   bearerToken?: string,
 ) => Promise<CanonicalPassport>;
-export const CLI_VERSION: '0.8.0';
+export const CLI_VERSION: '0.8.1';
 export const BASELINE_FORMAT_VERSION: 'interfacedelta-baseline-v2';
 export const INSPECTION_FORMAT_VERSION: 'interfacedelta-inspection-v2';
 export const CHECK_FORMAT_VERSION: 'interfacedelta-check-v2';
@@ -464,6 +464,7 @@ export function writeAtomic(
   path: string,
   contents: string,
   force?: boolean,
+  root?: string,
 ): Promise<void>;
 export function formatInspection(passport: CanonicalPassport): string;
 export function formatCheck(result: CheckResult): string;
@@ -914,3 +915,15 @@ export function runCitations(
   args: CitationsOptions,
   env: { env: Record<string, string | undefined>; fetch: typeof fetch },
 ): Promise<{ report: CitationsReport; output: string; exitCode: number }>;
+
+/** Reject symlinks at every path component within a canonical boundary. */
+export function assertNoSymlinkAncestors(
+  root: string,
+  destination: string,
+  allowMissing?: boolean,
+): Promise<string>;
+/** Validate a directory, optionally contained within a workspace boundary. */
+export function validateScanRoot(
+  root: string,
+  boundaryRoot?: string,
+): Promise<string>;

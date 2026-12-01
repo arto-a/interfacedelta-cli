@@ -87,7 +87,8 @@ function git(
     if (command === 'merge-base') {
       // A shallow clone lacks the history that joins any two commits.
       if (options.shallow) return { status: 1, stdout: '' };
-      const [, base, head] = rest;
+      const [, separator, base, head] = rest;
+      expect(separator).toBe('--');
       if (head === NEW)
         return { status: ancestors.has(base!) ? 0 : 1, stdout: '' };
       if (
@@ -565,3 +566,31 @@ describe('watch sync version', () => {
     expect(api.calls[3]!.headers.get('if-match')).toBe('"1"');
   });
 });
+
+it.each(['--flag', '../../admin', 'a'.repeat(39), 'g'.repeat(40)])(
+  'rejects unsafe remote commit SHA %s before using Git or the compare API',
+  async (commitSha) => {
+    const api = service(() => json(200, { syncVersion: '1', commitSha }));
+    const invocations: string[][] = [];
+    const fakeGit = git();
+    const result = await run(['watch', '--dependencies', file], {
+      fetch: api.fetch,
+      env: {
+        INTERFACEDELTA_API_TOKEN: TOKEN,
+        GITHUB_TOKEN: 'fixture-compare-token',
+      },
+      git: (args) => {
+        invocations.push(args);
+        return fakeGit(args);
+      },
+    });
+    expect(result.code).toBe(3);
+    expect(result.err).toContain('invalid stored commit SHA');
+    expect(api.calls).toHaveLength(1);
+    expect(
+      invocations.some(
+        (args) => args[0] === 'merge-base' || args[0] === 'cat-file',
+      ),
+    ).toBe(false);
+  },
+);

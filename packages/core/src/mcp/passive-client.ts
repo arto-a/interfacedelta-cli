@@ -1,5 +1,13 @@
-import { mcpAnnotationValues } from '../evidence/protocol-declarations';
 import { createHash } from 'node:crypto';
+import { mcpSkillsRecordEnabled } from '../atlas/mcp-skills-switch';
+import {
+  mapSkill,
+  skillDeclarations,
+  skillsInventory,
+  SKILLS_LIMITS,
+} from './skills';
+import { mcpAnnotationValues } from '../evidence/protocol-declarations';
+import { canonicalSha256 } from '@interfacedelta/common/canonical-json';
 import {
   PAYMENT_CHALLENGE_HEADER_MAX_CHARS,
   extractPaymentChallenge,
@@ -73,20 +81,39 @@ const mcpAppsUi = (meta: Record<string, unknown> | undefined) => {
     uiVisibility: visibility,
   };
 };
-const canonicalize = (value: unknown): unknown =>
-  Array.isArray(value)
-    ? value.map(canonicalize)
-    : object(value)
-      ? Object.fromEntries(
-          Object.entries(value as Record<string, unknown>)
-            .sort(([a], [b]) => a.localeCompare(b, 'en'))
-            .map(([key, item]) => [key, canonicalize(item)]),
-        )
-      : value;
-const artifactHash = (value: unknown): string =>
-  createHash('sha256')
-    .update(JSON.stringify(canonicalize(value)))
-    .digest('hex');
+const artifactHash = canonicalSha256;
+
+export const mapMcpTool = (value: unknown): McpToolItem | undefined => {
+  const item = object(value);
+  if (!item || typeof item.name !== 'string' || !object(item.inputSchema))
+    return undefined;
+  return {
+    name: item.name.slice(0, 300),
+    title: text(item.title, 300),
+    description: text(item.description),
+    inputSchemaPresent: true,
+    inputSchemaSha256: artifactHash(item.inputSchema),
+    inputSchemaCompatibility: projectJsonSchema(item.inputSchema),
+    outputSchemaPresent: object(item.outputSchema) !== undefined,
+    outputSchemaSha256: object(item.outputSchema)
+      ? artifactHash(item.outputSchema)
+      : undefined,
+    outputSchemaCompatibility: object(item.outputSchema)
+      ? projectJsonSchema(item.outputSchema)
+      : undefined,
+    explicitCapabilityId:
+      typeof object(item._meta)?.['com.interfacedelta/capabilityId'] ===
+      'string'
+        ? String(object(item._meta)!['com.interfacedelta/capabilityId']).slice(
+            0,
+            512,
+          )
+        : undefined,
+    annotationsPresent: object(item.annotations) !== undefined,
+    publisherDeclarations: mcpAnnotationValues(item.annotations),
+    ...mcpAppsUi(object(item._meta)),
+  };
+};
 
 type RpcResult =
   | {
@@ -442,6 +469,73 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
           eventTypes: [],
           complete: !malformedDeclaration,
         };
+    const skillDeclaration = mcpSkillsRecordEnabled()
+      ? skillDeclarations(capabilities)
+      : undefined;
+    let skillBytes = 0;
+    const skills =
+      skillDeclaration?.valid && object(capabilities.resources)
+        ? await this.list(
+            endpoint,
+            'skills/list',
+            'skills',
+            protocol.version,
+            session,
+            (value) => {
+              const skill = mapSkill(value, endpoint.href);
+              if (!skill) return undefined;
+              skillBytes += Buffer.byteLength(JSON.stringify(skill));
+              return skillBytes <= SKILLS_LIMITS.retainedBytes
+                ? skill
+                : undefined;
+            },
+            SKILLS_LIMITS.skills,
+          )
+        : undefined;
+    const malformedSkills =
+      skillDeclaration?.extensions.malformedDeclaration ||
+      (skills &&
+        new Set(skills.items.map((s) => s.uri)).size !== skills.items.length);
+    const code = skills?.failureCode;
+    const skillStatus =
+      malformedSkills || !skills
+        ? 'malformed'
+        : skills.complete
+          ? skills.items.some((s) => s.manifest === 'dynamic')
+            ? 'dynamic'
+            : 'complete'
+          : skillBytes > SKILLS_LIMITS.retainedBytes ||
+              [
+                'RESPONSE_TOO_LARGE',
+                'TOTAL_BYTE_LIMIT',
+                'REQUEST_LIMIT',
+              ].includes(code ?? '')
+            ? 'truncated'
+            : skills.failureRpcCode === -32601
+              ? 'unsupported'
+              : code === 'AUTH_REQUIRED' || code === 'PAYMENT_REQUIRED'
+                ? 'auth_required'
+                : skills.failureRpcCode === -32603
+                  ? 'unavailable'
+                  : code
+                    ? code.startsWith('MALFORMED_') ||
+                      code === 'JSON_RPC_ERROR' ||
+                      code === 'SSE_INVALID_UTF8'
+                      ? 'malformed'
+                      : 'unavailable'
+                    : skills.truncatedReason === 'malformed_result'
+                      ? 'malformed'
+                      : 'truncated';
+    const mcpSkills = skillDeclaration?.declared
+      ? skillsInventory(
+          true,
+          ['complete', 'dynamic', 'unsupported', 'auth_required'].includes(
+            skillStatus,
+          ),
+          skillStatus,
+          skills?.items ?? [],
+        )
+      : undefined;
     const serverInfo =
       protocol.era === 'modern'
         ? object(
@@ -479,6 +573,10 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
         prompts: capabilities.prompts !== undefined,
       },
       ...(mcpEvents ? { mcpEvents } : {}),
+      ...(mcpSkills ? { mcpSkills } : {}),
+      ...(skillDeclaration?.extensions.keys.length
+        ? { mcpExtensions: skillDeclaration.extensions }
+        : {}),
       mcpChangeSignals: observeListChanges(capabilities),
       oauthDynamicRegistration: {
         version: 'oauth-dynamic-registration-v1',
@@ -493,23 +591,46 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
 
   private async list<T>(
     endpoint: URL,
-    method: 'tools/list' | 'resources/list' | 'prompts/list' | 'events/list',
-    field: 'tools' | 'resources' | 'prompts' | 'events',
+    method:
+      | 'tools/list'
+      | 'resources/list'
+      | 'prompts/list'
+      | 'events/list'
+      | 'skills/list',
+    field: 'tools' | 'resources' | 'prompts' | 'events' | 'skills',
     version: string,
     session: string | undefined,
     map: (value: unknown) => T | undefined,
+    maxItems: number = MCP_LIMITS.maxItems,
   ): Promise<McpInventory<T>> {
     const items: T[] = [];
     const seen = new Set<string>();
     const cache: { ttlMs?: number; scope?: 'public' | 'private' }[] = [];
     let cursor: string | undefined;
-    for (let page = 1; page <= MCP_LIMITS.maxPages; page++) {
+    const maxPages =
+      method === 'skills/list' ? SKILLS_LIMITS.pages : MCP_LIMITS.maxPages;
+    const deadline = performance.now() + SKILLS_LIMITS.durationMs;
+    for (let page = 1; page <= maxPages; page++) {
+      if (method === 'skills/list' && performance.now() >= deadline)
+        return {
+          attempted: true,
+          count: items.length,
+          complete: false,
+          pages: page - 1,
+          cache,
+          items,
+          failureCode: 'TIMEOUT',
+        };
+
       const response = await this.rpc(
         endpoint,
         method,
         cursor ? { cursor } : {},
         version,
         session,
+        method === 'skills/list'
+          ? Math.max(1, deadline - performance.now())
+          : undefined,
       );
       if (!response.ok)
         return {
@@ -525,6 +646,28 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
           items,
           failureCode: response.code,
           failureRpcCode: response.rpcCode,
+        };
+      if (
+        method === 'skills/list' &&
+        (response.result.resultType !== 'complete' ||
+          typeof response.result.ttlMs !== 'number' ||
+          !Number.isFinite(response.result.ttlMs) ||
+          response.result.ttlMs < 0 ||
+          !['public', 'private'].includes(String(response.result.cacheScope)))
+      )
+        return {
+          attempted: true,
+          count: items.length,
+          complete: false,
+          truncatedReason: 'malformed_result',
+          pages: page,
+          cache,
+          items,
+          failureCode:
+            response.result.resultType &&
+            response.result.resultType !== 'complete'
+              ? 'INTERACTIVE_RESULT'
+              : 'MALFORMED_SKILLS_RESULT',
         };
       const values = response.result[field];
       if (
@@ -558,6 +701,16 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
               : undefined,
         });
       for (const value of values) {
+        if (method === 'skills/list' && items.length === maxItems)
+          return {
+            attempted: true,
+            count: items.length,
+            complete: false,
+            truncatedReason: 'item_limit',
+            pages: page,
+            cache,
+            items,
+          };
         const mapped = map(value);
         if (!mapped)
           return {
@@ -570,7 +723,7 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
             items,
           };
         items.push(mapped);
-        if (items.length === MCP_LIMITS.maxItems)
+        if (method !== 'skills/list' && items.length === maxItems)
           return {
             attempted: true,
             count: items.length,
@@ -587,6 +740,16 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
           attempted: true,
           count: items.length,
           complete: true,
+          pages: page,
+          cache,
+          items,
+        };
+      if (method === 'skills/list' && items.length === maxItems)
+        return {
+          attempted: true,
+          count: items.length,
+          complete: false,
+          truncatedReason: 'item_limit',
           pages: page,
           cache,
           items,
@@ -613,7 +776,7 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
         };
       seen.add(next);
       cursor = next;
-      if (page === MCP_LIMITS.maxPages)
+      if (page === maxPages)
         return {
           attempted: true,
           count: items.length,
@@ -668,36 +831,7 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
     }
   };
 
-  private readonly mapTool = (value: unknown): McpToolItem | undefined => {
-    const item = object(value);
-    if (!item || typeof item.name !== 'string' || !object(item.inputSchema))
-      return undefined;
-    return {
-      name: item.name.slice(0, 300),
-      title: text(item.title, 300),
-      description: text(item.description),
-      inputSchemaPresent: true,
-      inputSchemaSha256: artifactHash(item.inputSchema),
-      inputSchemaCompatibility: projectJsonSchema(item.inputSchema),
-      outputSchemaPresent: object(item.outputSchema) !== undefined,
-      outputSchemaSha256: object(item.outputSchema)
-        ? artifactHash(item.outputSchema)
-        : undefined,
-      outputSchemaCompatibility: object(item.outputSchema)
-        ? projectJsonSchema(item.outputSchema)
-        : undefined,
-      explicitCapabilityId:
-        typeof object(item._meta)?.['com.interfacedelta/capabilityId'] ===
-        'string'
-          ? String(
-              object(item._meta)!['com.interfacedelta/capabilityId'],
-            ).slice(0, 512)
-          : undefined,
-      annotationsPresent: object(item.annotations) !== undefined,
-      publisherDeclarations: mcpAnnotationValues(item.annotations),
-      ...mcpAppsUi(object(item._meta)),
-    };
-  };
+  private readonly mapTool = mapMcpTool;
   private readonly mapResource = (
     value: unknown,
   ): McpResourceItem | undefined => {
@@ -751,6 +885,7 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
     params: Record<string, unknown>,
     version?: string,
     session?: string,
+    timeoutMs?: number,
   ): Promise<RpcResult> {
     const id = `passport-${++this.requestId}`;
     const modern = version === MODERN_VERSION;
@@ -774,6 +909,7 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
       version,
       session,
       id,
+      timeoutMs,
     );
     if (!response.ok) return response;
     const parsed = this.parseResponse(
@@ -852,6 +988,7 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
     version?: string,
     session?: string,
     expectedId?: string,
+    timeoutMs?: number,
   ): Promise<
     | {
         ok: true;
@@ -878,6 +1015,9 @@ export class HttpPassiveMcpClient implements PassiveMcpClient {
       body,
       headers,
       maxBodyBytes: MCP_LIMITS.responseBytes,
+      ...(method === 'skills/list'
+        ? { redirect: 'reject' as const, timeoutMs }
+        : {}),
       stopAfterBody: expectedId
         ? (bytes, contentType) =>
             this.hasTerminalSseEvent(bytes, contentType, expectedId)

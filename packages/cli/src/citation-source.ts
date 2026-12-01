@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isIP } from 'node:net';
 import {
   citationNetwork,
@@ -27,6 +27,23 @@ export type SourceCheck =
 
 /** File sources are checkout-relative, even when scanning a subdirectory. */
 export async function citationCheckoutRoot(start: string): Promise<string> {
+  const ceilings = new Set<string>();
+  let resolveSymlinks = true;
+  for (const path of (process.env.GIT_CEILING_DIRECTORIES ?? '').split(
+    delimiter,
+  )) {
+    // Git's empty entry means subsequent ceilings need no symlink resolution.
+    if (!path) {
+      resolveSymlinks = false;
+      continue;
+    }
+    if (!isAbsolute(path)) continue;
+    try {
+      ceilings.add(resolveSymlinks ? await realpath(path) : resolve(path));
+    } catch {
+      // Git ignores ceilings that cannot be resolved.
+    }
+  }
   let current = start;
   while (true) {
     try {
@@ -36,7 +53,8 @@ export async function citationCheckoutRoot(start: string): Promise<string> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return start;
     }
     const parent = dirname(current);
-    if (parent === current) return start;
+    // Inspect the starting directory, but never ascend into a ceiling.
+    if (parent === current || ceilings.has(parent)) return start;
     current = parent;
   }
 }
@@ -117,13 +135,15 @@ export async function fetchCitationSource(
   const controller = new AbortController();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancellation: Promise<void> | undefined;
   const cancel = () => {
-    void reader?.cancel().catch(() => {});
+    cancellation ??= reader?.cancel().catch(() => {});
+    return cancellation;
   };
   const timeout = new Promise<SourceCheck>((resolve) => {
     timer = setTimeout(() => {
       controller.abort();
-      cancel();
+      void cancel();
       resolve({ status: 'unreachable' });
     }, SOURCE_TIMEOUT_MS);
   });
@@ -156,19 +176,29 @@ export async function fetchCitationSource(
       )
         return { status: 'unreachable', reason: 'blocked_non_public_address' };
       if (controller.signal.aborted) return { status: 'unreachable' };
-      const response = await network.request(url, addresses[0]!, {
-        headers: {
-          'User-Agent': `interfacedelta-cli/${CLI_VERSION}`,
-          'Accept-Encoding': 'identity',
-        },
-        signal: controller.signal,
-      });
+      let response: Response | undefined;
+      for (const address of addresses) {
+        if (controller.signal.aborted) return { status: 'unreachable' };
+        try {
+          response = await network.request(url, address, {
+            headers: {
+              'User-Agent': `interfacedelta-cli/${CLI_VERSION}`,
+              'Accept-Encoding': 'identity',
+            },
+            signal: controller.signal,
+          });
+          break;
+        } catch {
+          // Try each already-validated DNS address within the same deadline.
+        }
+      }
+      if (!response) return { status: 'unreachable' };
       if (controller.signal.aborted) {
-        void response.body?.cancel().catch(() => {});
+        await response.body?.cancel().catch(() => {});
         return { status: 'unreachable' };
       }
       if ([301, 302, 303, 307, 308].includes(response.status)) {
-        void response.body?.cancel().catch(() => {});
+        await response.body?.cancel().catch(() => {});
         const location = response.headers.get('location');
         if (redirects >= 3 || !location) return { status: 'unreachable' };
         current = new URL(location, current).href;
@@ -176,7 +206,7 @@ export async function fetchCitationSource(
         continue;
       }
       if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
+        await response.body?.cancel().catch(() => {});
         return {
           status:
             response.status === 404 || response.status === 410
@@ -192,7 +222,7 @@ export async function fetchCitationSource(
         (length !== null &&
           (!/^\d+$/.test(length) || Number(length) > SOURCE_MAX_BYTES))
       ) {
-        void response.body?.cancel().catch(() => {});
+        await response.body?.cancel().catch(() => {});
         return { status: 'unreachable' };
       }
       const hash = createHash('sha256');
@@ -205,12 +235,13 @@ export async function fetchCitationSource(
             if (done) break;
             size += value.byteLength;
             if (size > SOURCE_MAX_BYTES) {
-              cancel();
+              await cancel();
               return { status: 'unreachable' };
             }
             hash.update(value);
           }
         } finally {
+          await cancellation;
           reader.releaseLock();
           reader = undefined;
         }
@@ -223,7 +254,7 @@ export async function fetchCitationSource(
   try {
     return await Promise.race([request(), timeout]);
   } catch {
-    cancel();
+    await cancel();
     return { status: 'unreachable' };
   } finally {
     clearTimeout(timer);

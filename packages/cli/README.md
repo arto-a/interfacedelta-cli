@@ -2,7 +2,7 @@
 
 InterfaceDelta checks the agent services your project depends on (MCP servers, A2A agents, OpenAPI services) for interface changes, and tells you deterministically whether each change is breaking. It inspects public HTTPS interfaces locally, compares them with baselines committed to your repository, and fails CI when a configured change appears. Inspection and baseline checks run locally. `status` reads the hosted InterfaceDelta record; `watch` syncs dependencies when explicitly requested. No telemetry is sent. Inspection credentials require an explicit origin binding; hosted reads use their own configured key.
 
-The package is `interfacedelta` 0.8.0 and requires Node.js 22 or newer:
+The package is `interfacedelta` 0.8.1 and requires Node.js 22 or newer:
 
 ```sh
 npm install -g interfacedelta
@@ -238,6 +238,13 @@ infer renames. It supports `change.last.removedInputs` (string array) and
 those optional details. Unknown identifiers in instructions are not findings.
 Input names can occur in unrelated prose or refer to another tool: a location is
 an exact mention, not proof of a tool call or an invalid instruction.
+
+When using `skills --fail-on input_not_recorded`, be aware that the current live
+record API does not supply `removedInputs` or `renamedInputs`. Without those
+signed details, this selector cannot detect removed or renamed parameters and
+will not fail for them. A passing run is not evidence that parameters are
+unchanged. Use `breaking_change` and `tool_removed` for the available recorded
+change facts; the CLI does not infer parameter renames from the current list.
 
 `--json` returns one `interfacedelta-skills-v1` object with `truncated`, `filesRead`,
 `bytesRead`, `checked` (`endpoint`, `tool`, `sinceTime`), `mentions` (`path`, `line`,

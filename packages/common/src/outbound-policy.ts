@@ -97,18 +97,28 @@ export function parsePublicHttpsEndpoint(input: string): URL {
 }
 
 export const systemResolver: Resolver = async (hostname) => {
-  const [v4, v6] = await Promise.all([
-    resolve4(hostname).catch((error: NodeJS.ErrnoException) =>
-      error.code === 'ENODATA' ? [] : Promise.reject(error),
-    ),
-    resolve6(hostname).catch((error: NodeJS.ErrnoException) =>
-      error.code === 'ENODATA' ? [] : Promise.reject(error),
-    ),
+  // A broken or absent address family must not hide a usable answer from
+  // the other family. All returned addresses still pass the public-IP check.
+  const results = await Promise.allSettled([
+    resolve4(hostname),
+    resolve6(hostname),
   ]);
-  return [
-    ...v4.map((address) => ({ address, family: 4 as const })),
-    ...v6.map((address) => ({ address, family: 6 as const })),
-  ];
+  const addresses = results.flatMap((result, index) =>
+    result.status === 'fulfilled'
+      ? result.value.map((address) => ({
+          address,
+          family: index === 0 ? (4 as const) : (6 as const),
+        }))
+      : [],
+  );
+  if (addresses.length) return addresses;
+  const failure = results.find(
+    (result) =>
+      result.status === 'rejected' &&
+      (result.reason as NodeJS.ErrnoException)?.code !== 'ENODATA',
+  );
+  if (failure?.status === 'rejected') throw failure.reason;
+  return [];
 };
 
 export function assertAllAddressesPublic(

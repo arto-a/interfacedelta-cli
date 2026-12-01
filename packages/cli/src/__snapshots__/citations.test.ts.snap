@@ -129,7 +129,7 @@ exports[`citations golden output and SARIF paths > has stable table, JSON and SA
               },
             },
           ],
-          "version": "0.8.0",
+          "version": "0.8.1",
         },
       },
     },

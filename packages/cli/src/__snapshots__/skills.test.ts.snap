@@ -115,7 +115,7 @@ exports[`skills golden outputs > stable table, JSON and SARIF 3`] = `
               },
             },
           ],
-          "version": "0.8.0",
+          "version": "0.8.1",
         },
       },
     },

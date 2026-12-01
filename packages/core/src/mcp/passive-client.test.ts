@@ -1,3 +1,4 @@
+import { canonicalSha256 } from '@interfacedelta/common/canonical-json';
 import { normalizeDiscoveryReport } from '../passport/normalize';
 import { comparePassports } from '../passport/drift';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,6 +8,7 @@ import type {
   SafeOutboundClient,
 } from '../scanner/outbound-boundary';
 import {
+  mapMcpTool,
   HttpPassiveMcpClient,
   paymentChallengeResponse,
 } from './passive-client';
@@ -1216,11 +1218,20 @@ describe('passive MCP client', () => {
     expect(result.paymentChallenge).toBeDefined();
   });
   it('drops an unserializable challenge record but keeps the inspection', async () => {
-    // A ~20 KB body nested 10,000 deep passes extraction but overflowed the
-    // stack when the observation was serialized for storage.
+    // Deep publisher data can exceed serializer limits on supported Node
+    // versions. Inject that failure: newer V8 serializers use an iterative path
+    // and no longer overflow on the same 10,000-level fixture.
     const nested = '['.repeat(10_000) + ']'.repeat(10_000);
     const bodyText = `{"x402Version":1,"accepts":[{"scheme":"exact","z":${nested}}]}`;
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const serialize = JSON.stringify;
+    const stringify = vi
+      .spyOn(JSON, 'stringify')
+      .mockImplementation((value, replacer, space) => {
+        if (value && typeof value === 'object' && 'observationVersion' in value)
+          throw new RangeError('Serialization limit');
+        return serialize(value, replacer, space);
+      });
     try {
       const f = fake(() => ({
         ok: true,
@@ -1244,6 +1255,7 @@ describe('passive MCP client', () => {
         expect.objectContaining({ code: 'PAYMENT_CHALLENGE_EXTRACT_FAILED' }),
       );
     } finally {
+      stringify.mockRestore();
       warn.mockRestore();
     }
   });
@@ -1951,4 +1963,31 @@ it('cannot distinguish first-page method absence from an empty partial list afte
   expect(observed[0]!.inventoryGroups).toEqual(observed[1]!.inventoryGroups);
   expect(observed[0]!.consistency).toEqual(observed[1]!.consistency);
   expect(observed[0]!.fingerprints).toEqual(observed[1]!.fingerprints);
+});
+
+it('hashes MCP schemas with canonical UTF-16 ordering, including numeric property names', () => {
+  const inputSchema = {
+    type: 'object',
+    properties: {
+      '2': { type: 'string' },
+      '10': { type: 'number' },
+      Z: {},
+      a: {},
+      '😀': {},
+      '\uFFFD': {},
+    },
+  };
+  const outputSchema = { b: undefined, a: true };
+  const tool = mapMcpTool({ name: 'test', inputSchema, outputSchema });
+  expect(tool?.inputSchemaSha256).toBe(canonicalSha256(inputSchema));
+  expect(tool?.outputSchemaSha256).toBe(canonicalSha256({ a: true }));
+  const reversed = Object.fromEntries(
+    Object.entries(inputSchema.properties).reverse(),
+  );
+  expect(
+    mapMcpTool({
+      name: 'test',
+      inputSchema: { properties: reversed, type: 'object' },
+    })?.inputSchemaSha256,
+  ).toBe(tool?.inputSchemaSha256);
 });

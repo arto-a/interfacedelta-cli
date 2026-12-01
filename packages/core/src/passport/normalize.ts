@@ -1,3 +1,5 @@
+import { mcpSkillsRecordEnabled } from '../atlas/mcp-skills-switch';
+import { aggregateSkills } from '../mcp/skills';
 import { aggregateChangeSignals } from './change-signals';
 import type {
   AgentPassport,
@@ -136,6 +138,8 @@ export function passportSemanticProjection(passport: AgentPassport) {
           },
         }
       : {}),
+    ...(value.commerceHttp ? { commerceHttp: value.commerceHttp } : {}),
+    ...(value.mcpSkills?.declared ? { mcpSkills: value.mcpSkills } : {}),
     subject: { origin: value.subject.origin },
     protocols: value.protocols,
     artifacts: value.artifacts.map((artifact) => ({
@@ -1021,7 +1025,23 @@ export function normalizeDiscoveryReport(
           complete: true,
         }
       : undefined;
+  const skillEvidence = mcpSkillsRecordEnabled()
+    ? aggregateSkills(report.mcp.candidates, report.mcp.totalOmitted)
+    : {};
   const base = {
+    ...(report.commerceHttp
+      ? {
+          commerceHttp: {
+            url: report.commerceHttp.url,
+            method: report.commerceHttp.method,
+            status: report.commerceHttp.status,
+            ...(report.commerceHttp.httpStatus === undefined
+              ? {}
+              : { httpStatus: report.commerceHttp.httpStatus }),
+          },
+        }
+      : {}),
+    ...skillEvidence,
     ...aggregateChangeSignals(report.mcp.candidates),
     ...(mcpEvents ? { mcpEvents } : {}),
     schemaVersion: acpPresent

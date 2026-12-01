@@ -1,4 +1,5 @@
 import './test-network-block.cjs';
+import { computePassportFingerprint } from '@interfacedelta/core';
 import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -890,4 +891,87 @@ describe('skills golden outputs', () => {
       sarif.runs[0]!.invocations[0]!.toolExecutionNotifications,
     ).toHaveLength(1);
   });
+});
+
+it('filters --mcp-config to its normalized endpoint and excludes other baseline servers', async () => {
+  const { dir, path } = await workspace();
+  const baseline = JSON.parse(
+    await readFile(join(dir, '.interfacedelta/baseline.json'), 'utf8'),
+  );
+  const endpoint = baseline.passport.endpoints.find(
+    (item: { id: string }) => item.id === 'endpoint:tools',
+  );
+  baseline.passport.endpoints.push({
+    ...endpoint,
+    id: 'endpoint:other',
+    url: 'https://other.example/mcp',
+  });
+  const capability = baseline.passport.capabilities.find(
+    (item: { name: string }) => item.name === 'read_item',
+  );
+  baseline.passport.capabilities.push({
+    ...capability,
+    id: 'capability:other',
+    name: 'other_tool',
+    protocolKey: 'other_tool',
+    sourceEndpointId: 'endpoint:other',
+    sourceRef: 'endpoint:other',
+  });
+  baseline.fingerprint.value = computePassportFingerprint(baseline.passport);
+  baseline.passport.fingerprints.passport.value = baseline.fingerprint.value;
+  await skillFile(
+    dir,
+    '.interfacedelta/baseline.json',
+    JSON.stringify(baseline),
+  );
+  await skillFile(
+    dir,
+    'config.json',
+    JSON.stringify({
+      mcpServers: { selected: { url: 'https://TOOLS.example:443/mcp' } },
+    }),
+  );
+  await skillFile(dir, 'SKILL.md', 'read_item other_tool');
+  const env = environment(skillAnswer('read_item', { changedSinceTime: true }));
+  const result = await runSkills(
+    { dependencies: path, skillsDir: dir, mcpConfig: join(dir, 'config.json') },
+    env,
+  );
+  expect(result.report.checked).toEqual([input]);
+  expect(result.report.mentions.map((mention) => mention.tool)).toEqual([
+    'read_item',
+  ]);
+  expect(JSON.stringify(vi.mocked(env.fetch).mock.calls)).not.toContain(
+    'other.example',
+  );
+  expect(JSON.stringify(vi.mocked(env.fetch).mock.calls)).not.toContain(
+    'other_tool',
+  );
+});
+
+it('reads --mcp-config through an ancestor alias but rejects a symlinked target', async () => {
+  const { dir } = await workspace();
+  const aliasRoot = await mkdtemp(join(tmpdir(), 'skills-alias-'));
+  roots.push(aliasRoot);
+  await skillFile(
+    dir,
+    'nested/config.json',
+    JSON.stringify({ mcpServers: { tools: { url: SKILLS_ENDPOINT } } }),
+  );
+  await symlink(dir, join(aliasRoot, 'alias'));
+  await skillFile(
+    dir,
+    'config.json',
+    JSON.stringify({ servers: { tools: { url: SKILLS_ENDPOINT } } }),
+  );
+  expect(
+    await skillConfigEndpoints(join(aliasRoot, 'alias/config.json')),
+  ).toEqual([SKILLS_ENDPOINT]);
+  expect(
+    await skillConfigEndpoints(join(aliasRoot, 'alias/nested/config.json')),
+  ).toEqual([SKILLS_ENDPOINT]);
+  await symlink(join(dir, 'nested/config.json'), join(dir, 'nested/link.json'));
+  await expect(
+    skillConfigEndpoints(join(aliasRoot, 'alias/nested/link.json')),
+  ).rejects.toThrow('without symlinks');
 });

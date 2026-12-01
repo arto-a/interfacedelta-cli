@@ -1,4 +1,5 @@
-import { dirname, resolve } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { ConfigurationError, InspectionError } from './errors';
 import { writeAtomic } from './io';
 import {
@@ -82,8 +83,13 @@ export async function skillConfigEndpoints(file: string): Promise<string[]> {
   let config: Record<string, unknown>;
   try {
     const path = resolve(file);
-    const root = await validateScanRoot(dirname(path));
-    const result = await readCandidate(root, path, 1024 * 1024);
+    if ((await lstat(path)).isSymbolicLink()) throw new Error();
+    const root = await validateScanRoot(await realpath(dirname(path)));
+    const result = await readCandidate(
+      root,
+      join(root, basename(path)),
+      1024 * 1024,
+    );
     if (result.content === undefined || result.truncated) throw new Error();
     config = object(JSON.parse(result.content));
   } catch {
@@ -403,7 +409,7 @@ export async function runSkills(args: SkillsOptions, env: StatusEnvironment) {
             : 'must be a directory without symlinks and must not change during validation';
     throw new ConfigurationError(`Skills directory ${reason}.`);
   }
-  const tools = await statusInputs(args);
+  let tools = await statusInputs(args);
   if (args.mcpConfig) {
     const endpoints = await skillConfigEndpoints(args.mcpConfig);
     const known = new Set(tools.map((tool) => new URL(tool.endpoint).href));
@@ -411,6 +417,8 @@ export async function runSkills(args: SkillsOptions, env: StatusEnvironment) {
       throw new ConfigurationError(
         'An MCP config server has no baseline tool inventory. Record its MCP dependency with interfacedelta baseline first; configs contain URLs, not tool names.',
       );
+    const selected = new Set(endpoints);
+    tools = tools.filter((tool) => selected.has(new URL(tool.endpoint).href));
   }
   const unique = new Map<string, InputTool>();
   for (const tool of tools) {

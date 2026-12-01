@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 /** Citation v1 deliberately has no Markdown or shell interpretation. */
 export type CitationMetadata = { checked?: string; label?: string };
 export type ToolCitation = CitationMetadata & {
@@ -55,6 +56,8 @@ export function citationEndpoint(value: string): boolean {
       !hasControl(value) &&
       !url.username &&
       !url.password &&
+      !url.port &&
+      !isIP(url.hostname.replace(/^\[|\]$/g, '')) &&
       !url.search &&
       !url.hash &&
       !/[?#]$/.test(value)
@@ -86,6 +89,8 @@ export function citationUri(value: string): boolean {
       !hasControl(value) &&
       !url.username &&
       !url.password &&
+      !url.port &&
+      !isIP(url.hostname.replace(/^\[|\]$/g, '')) &&
       !value.split('/')[2]!.includes('@')
     );
   } catch {

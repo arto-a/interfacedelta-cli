@@ -1,3 +1,4 @@
+import { assertNoSymlinkAncestors } from './safe-fs';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -251,7 +252,7 @@ async function readValidatedCandidate(
   // identity provide a best-effort fallback; path resolution is not atomic.
   const handle = await open(
     path,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK,
   );
   try {
     const opened = await handle.stat();
@@ -300,8 +301,13 @@ async function readValidatedCandidate(
 }
 
 /** Shared root validation for bounded, symlink-safe local scans. */
-export async function validateScanRoot(root: string): Promise<string> {
-  const requestedRoot = resolve(root);
+export async function validateScanRoot(
+  root: string,
+  boundaryRoot?: string,
+): Promise<string> {
+  const requestedRoot = boundaryRoot
+    ? await assertNoSymlinkAncestors(boundaryRoot, resolve(root))
+    : resolve(root);
   const rootStat = await lstat(requestedRoot);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink())
     throw new Error('Likely-uses root must be a directory, not a symlink');

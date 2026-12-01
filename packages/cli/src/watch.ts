@@ -270,6 +270,14 @@ async function readStored(
     throw new InspectionError(
       'InterfaceDelta returned no usable sync version.',
     );
+  if (
+    body.commitSha != null &&
+    (typeof body.commitSha !== 'string' ||
+      !/^[0-9a-f]{40}$/i.test(body.commitSha))
+  )
+    throw new InspectionError(
+      'InterfaceDelta returned an invalid stored commit SHA.',
+    );
   return {
     syncVersion,
     commitSha: typeof body.commitSha === 'string' ? body.commitSha : null,
@@ -291,9 +299,13 @@ async function ordering(
   const { git, env } = environment;
   const known = git(['cat-file', '-e', `${stored}^{commit}`]).status === 0;
   if (known) {
-    if (git(['merge-base', '--is-ancestor', stored, current]).status === 0)
+    if (
+      git(['merge-base', '--is-ancestor', '--', stored, current]).status === 0
+    )
       return 'ahead';
-    if (git(['merge-base', '--is-ancestor', current, stored]).status === 0)
+    if (
+      git(['merge-base', '--is-ancestor', '--', current, stored]).status === 0
+    )
       return 'behind';
     // In a shallow clone both commits can be present while the history that
     // joins them is not: unknown, not diverged.

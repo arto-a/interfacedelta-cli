@@ -1,3 +1,4 @@
+import { canonicalJson } from '@interfacedelta/common/canonical-json';
 import { validateAcp } from './acp';
 import { validateUcp } from './ucp';
 import type {
@@ -167,16 +168,6 @@ const source = (
   status: item.status,
   ...(item.summary ? { entries: item.summary.entries } : {}),
 });
-const canonical = (value: unknown): string =>
-  Array.isArray(value)
-    ? `[${value.map(canonical).join(',')}]`
-    : value && typeof value === 'object'
-      ? `{${Object.entries(value as Record<string, unknown>)
-          .filter(([, item]) => item !== undefined)
-          .sort(([a], [b]) => a.localeCompare(b, 'en'))
-          .map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`)
-          .join(',')}}`
-      : JSON.stringify(value);
 const signature = (summary: ArdSummary, identifier: string) => {
   const declaration = summary.declarations.find(
     (item) => item.identifier === identifier,
@@ -184,7 +175,7 @@ const signature = (summary: ArdSummary, identifier: string) => {
   const inline = summary.mcpServerCardInline?.find(
     (item) => item.identifier === identifier,
   )?.data;
-  return canonical({
+  return canonicalJson({
     identifier,
     displayName: declaration?.displayName,
     type: declaration?.type,

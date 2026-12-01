@@ -53,6 +53,8 @@ export interface RetrievalFailure {
 }
 export type RetrievalResult = RetrievedDocument | RetrievalFailure;
 export interface OutboundPostOptions {
+  /** Optional tighter deadline; never extends the shared request timeout. */
+  readonly timeoutMs?: number;
   readonly redirect?: 'reject';
   /** Delivery acceptance only; inspection failures retain their canonical evidence shape. */
   readonly retainOversizedResponseStatus?: boolean;
@@ -67,6 +69,7 @@ export interface OutboundPostOptions {
   readonly stopAfterBody?: (body: Buffer, contentType?: string) => boolean;
 }
 export interface OutboundGetOptions {
+  readonly method?: 'GET' | 'HEAD';
   readonly redirect?: 'reject';
   readonly maxBodyBytes?: number;
   readonly accept?: string;
@@ -82,7 +85,7 @@ export type OutboundRequestAuthorization = { readonly requestId: string };
 export interface OutboundRequestBoundary {
   beforeRequest(input: {
     readonly url: URL;
-    readonly method: 'GET' | 'POST';
+    readonly method: 'GET' | 'HEAD' | 'POST';
     readonly kind: OutboundRequestKind;
   }): Promise<OutboundRequestAuthorization>;
   afterRequest(input: {
@@ -170,20 +173,22 @@ const nodeTransport: Transport = (
           request.destroy();
         } else {
           chunks.push(chunk);
-          const buffered = Buffer.concat(chunks);
-          const contentType = Array.isArray(response.headers['content-type'])
-            ? response.headers['content-type'][0]
-            : response.headers['content-type'];
-          if (stopAfterBody?.(buffered, contentType)) {
-            settled = true;
-            clearTimeout(deadline);
-            resolve({
-              status: response.statusCode ?? 0,
-              headers: response.headers,
-              body: buffered,
-            });
-            response.destroy();
-            request.destroy();
+          if (stopAfterBody) {
+            const buffered = Buffer.concat(chunks);
+            const contentType = Array.isArray(response.headers['content-type'])
+              ? response.headers['content-type'][0]
+              : response.headers['content-type'];
+            if (stopAfterBody(buffered, contentType)) {
+              settled = true;
+              clearTimeout(deadline);
+              resolve({
+                status: response.statusCode ?? 0,
+                headers: response.headers,
+                body: buffered,
+              });
+              response.destroy();
+              request.destroy();
+            }
           }
         }
       });
@@ -275,7 +280,7 @@ export class ConstrainedHttpsClient implements SafeOutboundClient {
   ): Promise<RetrievalResult> {
     return this.perform(
       initialUrl,
-      'GET',
+      options.method ?? 'GET',
       undefined,
       options.accept ? { accept: options.accept } : {},
       options.maxBodyBytes ?? OUTBOUND_LIMITS.maxBodyBytes,
@@ -301,12 +306,13 @@ export class ConstrainedHttpsClient implements SafeOutboundClient {
       options.credentialHeaders,
       options.redirect,
       options.retainOversizedResponseStatus,
+      options.timeoutMs,
     );
   }
 
   private async perform(
     initialUrl: URL,
-    method: 'GET' | 'POST',
+    method: 'GET' | 'HEAD' | 'POST',
     body: Buffer | undefined,
     additionalHeaders: Readonly<Record<string, string>>,
     maxBodyBytes: number,
@@ -315,6 +321,7 @@ export class ConstrainedHttpsClient implements SafeOutboundClient {
     credentialHeaders: Readonly<Record<string, string>> = {},
     redirect?: 'reject',
     retainOversizedResponseStatus = false,
+    timeoutMs: number = OUTBOUND_LIMITS.timeoutMs,
   ): Promise<RetrievalResult> {
     const started = performance.now();
     const redirects: RedirectObservation[] = [];
@@ -347,7 +354,8 @@ export class ConstrainedHttpsClient implements SafeOutboundClient {
       try {
         addresses = await beforeDeadline(
           validateAndResolve(current, this.resolver),
-          OUTBOUND_LIMITS.timeoutMs - (performance.now() - started),
+          Math.min(OUTBOUND_LIMITS.timeoutMs, timeoutMs) -
+            (performance.now() - started),
         );
       } catch (error) {
         if (authorization)
@@ -397,7 +405,8 @@ export class ConstrainedHttpsClient implements SafeOutboundClient {
           maxBodyBytes,
           Math.max(
             1,
-            OUTBOUND_LIMITS.timeoutMs - (performance.now() - started),
+            Math.min(OUTBOUND_LIMITS.timeoutMs, timeoutMs) -
+              (performance.now() - started),
           ),
           body,
           stopAfterBody,
@@ -469,6 +478,18 @@ export class ConstrainedHttpsClient implements SafeOutboundClient {
           });
           if (next.origin !== current.origin)
             delete requestHeaders['mcp-session-id'];
+          if (response.status === 303 && method === 'POST') {
+            method = 'GET';
+            body = undefined;
+            for (const header of Object.keys(requestHeaders)) {
+              if (
+                ['content-length', 'content-type'].includes(
+                  header.toLowerCase(),
+                )
+              )
+                delete requestHeaders[header];
+            }
+          }
           current = next;
           continue;
         }

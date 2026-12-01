@@ -1,17 +1,20 @@
 import './test-network-block.cjs';
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { delimiter, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseArguments } from './arguments';
 import { runCite } from './cite';
 import {
@@ -45,15 +48,30 @@ import {
 import { runCli } from './run';
 import { skillFile } from './skills-fixture';
 
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...original, lstat: vi.fn(original.lstat) };
+});
+
 const roots: string[] = [];
+beforeEach(async () => {
+  vi.mocked(lstat).mockReset();
+  vi.stubEnv(
+    'GIT_CEILING_DIRECTORIES',
+    [tmpdir(), await realpath(tmpdir())].join(delimiter),
+  );
+});
 afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const root of roots.splice(0))
     await rm(root, { recursive: true, force: true });
 });
 async function workspace() {
-  const root = await mkdtemp(join(tmpdir(), 'citation-source-'));
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), 'citation-source-')),
+  );
   roots.push(root);
   return root;
 }
@@ -147,6 +165,9 @@ describe('source citation v1 parser', () => {
       'https://user:pass@sources.example/paper',
       'https://@sources.example/paper',
       'https://sources.example/with space',
+      'https://sources.example:8443/paper',
+      'https://93.184.216.34/paper',
+      'https://[2606:4700:4700::1111]/paper',
     ].map((uri) => lines[1]!.replace(urlCitation.uri, uri)),
     ...['http://code.example/repo', 'https://user:pass@code.example/repo'].map(
       (repo) => lines[2]!.replace(gitCitation.repo, repo),
@@ -187,12 +208,14 @@ describe('source citation v1 parser', () => {
   it.each([
     `${gitCitation.repo}@${gitCitation.commit}`,
     `${gitCitation.repo}@${'b'.repeat(64)}:docs/x.md`,
-    `https://code.example:8443/repo@${gitCitation.commit}:docs/x.md`,
+    `https://code.example:443/repo@${gitCitation.commit}:docs/x.md`,
   ])('parses full Git pins: %s', (value) => {
     expect(parseGitSource(value)).toMatchObject({ kind: 'git' });
   });
   it.each([
     `http://code.example/repo@${gitCitation.commit}`,
+    `https://code.example:8443/repo@${gitCitation.commit}`,
+    `https://93.184.216.34/repo@${gitCitation.commit}`,
     `https://user:pass@code.example/repo@${gitCitation.commit}`,
     `${gitCitation.repo}@main`,
     `${gitCitation.repo}@${gitCitation.commit}:../x`,
@@ -200,6 +223,59 @@ describe('source citation v1 parser', () => {
     `${gitCitation.repo}@${'b'.repeat(41)}`,
   ])('rejects invalid Git argument: %s', (value) =>
     expect(() => parseGitSource(value)).toThrow(),
+  );
+});
+
+describe('citation checkout discovery', () => {
+  it.each(['file', 'directory'])(
+    'does not inspect a ceiling containing a .git %s',
+    async (kind) => {
+      const root = await workspace();
+      const ceiling = join(root, 'ceiling');
+      const scanRoot = join(ceiling, 'nested', 'scan');
+      await mkdir(scanRoot, { recursive: true });
+      if (kind === 'directory') await mkdir(join(ceiling, '.git'));
+      else await writeFile(join(ceiling, '.git'), 'gitdir: fixture');
+      vi.stubEnv(
+        'GIT_CEILING_DIRECTORIES',
+        [root, ceiling + '/'].join(delimiter),
+      );
+      const stat = vi.mocked(lstat);
+      expect(await citationCheckoutRoot(scanRoot)).toBe(scanRoot);
+      expect(stat).toHaveBeenCalledWith(join(scanRoot, '.git'));
+      expect(stat).not.toHaveBeenCalledWith(join(ceiling, '.git'));
+      // The ceiling does not exclude a checkout below it or the starting directory.
+      const checkout = join(ceiling, 'nested');
+      await mkdir(join(checkout, '.git'));
+      expect(await citationCheckoutRoot(scanRoot)).toBe(checkout);
+      expect(await citationCheckoutRoot(ceiling)).toBe(ceiling);
+    },
+  );
+
+  it('resolves symlinked ceiling paths', async () => {
+    const root = await workspace();
+    const ceiling = join(root, 'ceiling');
+    const scanRoot = join(ceiling, 'nested');
+    await mkdir(scanRoot, { recursive: true });
+    await mkdir(join(ceiling, '.git'));
+    const alias = join(root, 'alias');
+    await symlink(ceiling, alias);
+    vi.stubEnv('GIT_CEILING_DIRECTORIES', alias);
+    expect(await citationCheckoutRoot(await realpath(scanRoot))).toBe(
+      await realpath(scanRoot),
+    );
+  });
+
+  it.each([undefined, ''])(
+    'preserves discovery with ceiling %j',
+    async (value) => {
+      const root = await workspace();
+      const scanRoot = join(root, 'nested');
+      await mkdir(scanRoot);
+      await mkdir(join(root, '.git'));
+      vi.stubEnv('GIT_CEILING_DIRECTORIES', value);
+      expect(await citationCheckoutRoot(scanRoot)).toBe(root);
+    },
   );
 });
 
@@ -240,7 +316,7 @@ describe('file source checks', () => {
     await skillFile(root, 'nested/SKILL.md', formatCitation(fileCitation));
     await skillFile(root, 'nested/' + fileCitation.path, 'source bytes');
     const original = fs.lstat;
-    vi.spyOn(fs, 'lstat').mockImplementation(
+    vi.mocked(lstat).mockImplementation(
       (...args: Parameters<typeof fs.lstat>) => {
         if (args[0] === join(root, '.git'))
           return Promise.reject(
@@ -251,6 +327,7 @@ describe('file source checks', () => {
     );
     const scanRoot = join(root, 'nested');
     expect(await citationCheckoutRoot(scanRoot)).toBe(scanRoot);
+    expect(lstat).toHaveBeenCalledWith(join(root, '.git'));
     expect(
       (await runCitations({ dir: scanRoot }, environment())).report
         .citations[0]!.status,
@@ -371,10 +448,15 @@ describe('public source address guard', () => {
     async (host) => {
       const uri = `https://${host}/source`;
       const env = environment();
-      expect(await fetchCitationSource(uri, env)).toMatchObject({
-        status: 'unreachable',
-        reason: expect.stringMatching(/^blocked_/),
-      });
+      const literal = isIP(host.replace(/^\[|\]$/g, ''));
+      expect(await fetchCitationSource(uri, env)).toMatchObject(
+        literal
+          ? { status: 'malformed' }
+          : {
+              status: 'unreachable',
+              reason: expect.stringMatching(/^blocked_/),
+            },
+      );
       expect(env.citationNetwork.lookup).not.toHaveBeenCalled();
       expect(env.fetch).not.toHaveBeenCalled();
       const redirectEnv = environment(null, {
@@ -383,10 +465,14 @@ describe('public source address guard', () => {
       });
       expect(
         await fetchCitationSource(urlCitation.uri, redirectEnv),
-      ).toMatchObject({
-        status: 'unreachable',
-        reason: expect.stringMatching(/^blocked_/),
-      });
+      ).toMatchObject(
+        literal
+          ? { status: 'unreachable' }
+          : {
+              status: 'unreachable',
+              reason: expect.stringMatching(/^blocked_/),
+            },
+      );
       expect(redirectEnv.fetch).toHaveBeenCalledTimes(1);
       expect(redirectEnv.citationNetwork.lookup).toHaveBeenCalledTimes(1);
     },
@@ -471,20 +557,27 @@ describe('public source address guard', () => {
       '[::ffff:93.184.216.34]',
     ]) {
       const env = environment();
-      expect(
-        (await fetchCitationSource(`https://${host}/source`, env)).status,
-      ).toBe('current');
-      expect(env.citationNetwork.lookup).not.toHaveBeenCalled();
+      const address = host.replace(/^\[|\]$/g, '');
+      env.citationNetwork.lookup.mockResolvedValue([
+        { address, family: isIP(address) },
+      ]);
+      expect((await fetchCitationSource(urlCitation.uri, env)).status).toBe(
+        'current',
+      );
+      expect(env.citationNetwork.lookup).toHaveBeenCalledTimes(1);
     }
   });
   it('uses the same guard and clear reasons in cite --url and citations --fetch', async () => {
     const root = await workspace();
     vi.spyOn(process, 'cwd').mockReturnValue(root);
-    const uri = 'https://127.0.0.1/private';
+    const uri = 'https://private.example/private';
     const file = join(root, 'SKILL.md');
     await skillFile(root, 'SKILL.md', formatCitation({ ...urlCitation, uri }));
     const original = await readFile(file, 'utf8');
     const env = environment();
+    env.citationNetwork.lookup.mockResolvedValue([
+      { address: '127.0.0.1', family: 4 },
+    ]);
     const result = await runCitations(
       { dir: root, fetch: true, failOn: 'unreachable' },
       env,
@@ -723,25 +816,38 @@ describe('bounded URL checks with injected fetch; no internet', () => {
     );
     let active = 0,
       maximum = 0;
+    let release!: () => void;
+    let full!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      full = resolve;
+    });
     const fetcher = vi.fn<typeof fetch>(async () => {
       active++;
       maximum = Math.max(maximum, active);
+      if (active === 4) full();
       return new Response(
         new ReadableStream<Uint8Array>({
-          start(controller) {
-            setTimeout(() => {
-              active--;
-              controller.enqueue(new TextEncoder().encode('source bytes'));
-              controller.close();
-            }, 5);
+          async start(controller) {
+            await gate;
+            active--;
+            controller.enqueue(new TextEncoder().encode('source bytes'));
+            controller.close();
           },
         }),
       );
     });
-    const result = await runCitations(
+    const pending = runCitations(
       { dir: root, fetch: true },
       { env: {}, ...networkEnvironment(fetcher) },
     );
+    await started;
+    expect(active).toBe(4);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    release();
+    const result = await pending;
     expect(
       result.report.citations.every((item) => item.status === 'current'),
     ).toBe(true);
@@ -988,3 +1094,81 @@ describe('source output goldens', () => {
     expect(citationsToSarif(report)).toMatchSnapshot();
   });
 });
+
+it('tries validated addresses after connect failures without repeating DNS', async () => {
+  const env = environment();
+  const addresses = [
+    { address: '2606:4700:4700::1111', family: 6 },
+    { address: '93.184.216.34', family: 4 },
+  ];
+  env.citationNetwork.lookup.mockResolvedValue(addresses);
+  env.citationNetwork.request.mockRejectedValueOnce(
+    new Error('IPv6 unavailable'),
+  );
+  expect((await fetchCitationSource(urlCitation.uri, env)).status).toBe(
+    'current',
+  );
+  expect(env.citationNetwork.lookup).toHaveBeenCalledTimes(1);
+  expect(env.citationNetwork.request.mock.calls.map((call) => call[1])).toEqual(
+    addresses,
+  );
+  expect(env.citationNetwork.request.mock.calls[0]![2].signal).toBe(
+    env.citationNetwork.request.mock.calls[1]![2].signal,
+  );
+});
+
+it('awaits asynchronous body cancellation before releasing an oversized reader', async () => {
+  let finish!: () => void;
+  let started!: () => void;
+  const cancelling = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const cancelled = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(SOURCE_MAX_BYTES + 1));
+    },
+    cancel() {
+      started();
+      return cancelled;
+    },
+  });
+  const release = vi.spyOn(
+    ReadableStreamDefaultReader.prototype,
+    'releaseLock',
+  );
+  const pending = fetchCitationSource(urlCitation.uri, environment(body));
+  await cancelling;
+  expect(body.locked).toBe(true);
+  expect(release).not.toHaveBeenCalled();
+  finish();
+  expect(await pending).toEqual({ status: 'unreachable' });
+  expect(body.locked).toBe(false);
+  expect(release).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  'https://93.184.216.34/paper',
+  'https://[2606:4700:4700::1111]/paper',
+  'https://sources.example:8443/paper',
+])(
+  'rejects literal hosts and non-443 ports without DNS or a source request: %s',
+  async (uri) => {
+    const env = environment();
+    expect(await fetchCitationSource(uri, env)).toEqual({
+      status: 'malformed',
+    });
+    expect(env.citationNetwork.lookup).not.toHaveBeenCalled();
+    expect(env.citationNetwork.request).not.toHaveBeenCalled();
+    const redirected = environment(null, {
+      status: 302,
+      headers: { location: uri },
+    });
+    expect(await fetchCitationSource(urlCitation.uri, redirected)).toEqual({
+      status: 'unreachable',
+    });
+    expect(redirected.citationNetwork.request).toHaveBeenCalledTimes(1);
+  },
+);

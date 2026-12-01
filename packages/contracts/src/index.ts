@@ -590,7 +590,22 @@ export interface OpenApiObservation {
   readonly documents: readonly OpenApiDocumentObservation[];
 }
 
+export const commerceHttpObservationSchema = z
+  .object({
+    url: z.string().url().max(2048),
+    method: z.enum(['GET', 'HEAD']),
+    httpStatus: z.number().int().min(100).max(599).optional(),
+    status: z.enum(['responded', 'blocked', 'unreachable', 'policy_limited']),
+  })
+  .strict();
+export type CommerceHttpObservation = z.infer<
+  typeof commerceHttpObservationSchema
+>;
+
 export interface DiscoveryReport {
+  readonly commerceHttp?: CommerceHttpObservation & {
+    paymentChallenge?: McpPaymentChallenge;
+  };
   readonly inputUrl: string;
   readonly origin: string;
   readonly inspectedAt: string;
@@ -787,6 +802,48 @@ export interface McpToolItem {
   /** Declared `_meta.ui.visibility` values, verbatim and bounded. */
   readonly uiVisibility?: readonly string[];
 }
+export const mcpExtensionsSchema = z.object({
+  keys: z.array(z.string().min(1).max(120)).max(32),
+  tasksDeclared: z.boolean(),
+  malformedDeclaration: z.boolean(),
+  extensionsWithheld: z.number().int().nonnegative().optional(),
+});
+export const mcpSkillSchema = z.object({
+  server: z.string().max(2048),
+  uri: z.string().min(1).max(2048),
+  name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
+  frontmatterSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  manifest: z.union([
+    z.literal('dynamic'),
+    z.object({
+      files: z.number().int().nonnegative(),
+      bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+      sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    }),
+  ]),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export const mcpSkillsSchema = z.object({
+  version: z.literal('mcp-skills-v1'),
+  declared: z.boolean(),
+  complete: z.boolean(),
+  status: z.enum([
+    'complete',
+    'dynamic',
+    'unavailable',
+    'unsupported',
+    'auth_required',
+    'malformed',
+    'truncated',
+    'not_declared',
+  ]),
+  skills: z.array(mcpSkillSchema).max(400),
+  inventoryFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type McpSkill = z.infer<typeof mcpSkillSchema>;
+export type McpSkills = z.infer<typeof mcpSkillsSchema>;
+export type McpExtensions = z.infer<typeof mcpExtensionsSchema>;
+
 export const mcpEventTypeSchema = z.object({
   name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
   descriptionLength: z.number().int().nonnegative().optional(),
@@ -889,6 +946,8 @@ export interface McpCandidateResult {
   };
   readonly capabilities?: Readonly<Record<string, boolean>>;
   readonly mcpEvents?: McpEvents;
+  readonly mcpSkills?: McpSkills;
+  readonly mcpExtensions?: McpExtensions;
   readonly mcpChangeSignals?: McpChangeSignals;
   readonly oauthDynamicRegistration?: OAuthDynamicRegistration;
   readonly tools?: McpInventory<McpToolItem>;
@@ -993,7 +1052,10 @@ const structuredPassportObject = z.object({
   oauthDynamicRegistration: oauthDynamicRegistrationSchema.optional(),
   schemaVersion: z.enum(['0.4.0', '0.5.0', '0.6.0', '0.7.0']),
   mcpEvents: mcpEventsSchema.optional(),
+  mcpSkills: mcpSkillsSchema.optional(),
+  mcpExtensions: mcpExtensionsSchema.optional(),
   commerce: commerceEvidenceSchema.optional(),
+  commerceHttp: commerceHttpObservationSchema.optional(),
   acpObservation: z.string().optional(),
   ucpObservation: z.string().optional(),
   subject: z.object({

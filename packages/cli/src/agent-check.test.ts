@@ -5,7 +5,14 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -2050,5 +2057,72 @@ describe('config labels are separate from credential fields', () => {
       name: 'secret-token-tools',
       status: 'checked',
     });
+  });
+});
+
+describe('agent config file boundaries', () => {
+  it.each(['.mcp.json', '.cursor/mcp.json'])(
+    'rejects a discovered symlink at %s before reading private config',
+    async (name) => {
+      const root = await temp('config-boundary');
+      const outside = await temp('private-config');
+      const privateConfig = await write(
+        join(outside, 'mcp.json'),
+        JSON.stringify({
+          mcpServers: { private: { url: 'https://private.example/mcp' } },
+        }),
+      );
+      if (name.startsWith('.cursor/'))
+        await symlink(outside, join(root, '.cursor'));
+      else await symlink(privateConfig, join(root, name));
+      await expect(readAgentConfigs({ path: root })).rejects.toThrow(
+        'could not be read',
+      );
+    },
+  );
+  it('rejects oversized discovered and explicit configs cleanly', async () => {
+    const root = await temp('config-cap');
+    const file = await write(
+      join(root, '.mcp.json'),
+      ' '.repeat(1024 * 1024 + 1),
+    );
+    await expect(readAgentConfigs({ path: root })).rejects.toThrow(
+      'could not be read',
+    );
+    await expect(readAgentConfigs({ config: file })).rejects.toThrow(
+      'could not be read',
+    );
+  });
+  it('rejects explicit symlink targets and devices', async () => {
+    const root = await temp('explicit-config');
+    const file = await write(join(root, 'config.json'), '{"mcpServers":{}}');
+    await symlink(file, join(root, 'link.json'));
+    await expect(
+      readAgentConfigs({ config: join(root, 'link.json') }),
+    ).rejects.toThrow('could not be read');
+    if (process.platform === 'linux')
+      await expect(readAgentConfigs({ config: '/dev/zero' })).rejects.toThrow(
+        'could not be read',
+      );
+  });
+  it('applies the same cap and no-target-symlink rule to opted-in user configs', async () => {
+    const root = await temp('user-config');
+    await write(join(root, '.mcp.json'), '{"mcpServers":{}}');
+    await write(join(root, '.cursor/mcp.json'), ' '.repeat(1024 * 1024 + 1));
+    const defaults = { home: root, platform: 'linux' as const };
+    await expect(
+      readAgentConfigs(
+        { config: join(root, '.mcp.json'), includeUserConfigs: true },
+        defaults,
+      ),
+    ).rejects.toThrow('could not be read');
+    await rm(join(root, '.cursor/mcp.json'));
+    await symlink(join(root, '.mcp.json'), join(root, '.cursor/mcp.json'));
+    await expect(
+      readAgentConfigs(
+        { config: join(root, '.mcp.json'), includeUserConfigs: true },
+        defaults,
+      ),
+    ).rejects.toThrow('could not be read');
   });
 });

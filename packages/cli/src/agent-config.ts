@@ -1,6 +1,8 @@
-import { access, readFile, stat } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { readSafeText } from './safe-fs';
+import { validateScanRoot } from './likely-uses';
 import { ConfigurationError } from './errors';
 import { redact, registerSecret } from './secrets';
 
@@ -206,7 +208,7 @@ async function existing(paths: readonly string[]): Promise<string[]> {
   const found: string[] = [];
   for (const path of paths) {
     try {
-      await access(path);
+      await lstat(path);
       found.push(path);
     } catch {
       // Missing optional files are skipped; required ones error on read.
@@ -215,9 +217,9 @@ async function existing(paths: readonly string[]): Promise<string[]> {
   return found;
 }
 
-async function readText(path: string): Promise<string> {
+async function readText(path: string, root?: string): Promise<string> {
   try {
-    return await readFile(path, 'utf8');
+    return await readSafeText(path, 1024 * 1024, root);
   } catch {
     throw new ConfigurationError(`Config file could not be read: ${path}.`);
   }
@@ -240,13 +242,14 @@ export async function readAgentConfigs(
   },
 ): Promise<{ configs: string[]; servers: AgentConfigServer[] }> {
   let files: string[];
+  let projectRoot: string | undefined;
   if (options.config) {
     files = [options.config];
   } else {
     const target = resolve(options.path ?? '.');
     let stats;
     try {
-      stats = await stat(target);
+      stats = await lstat(target);
     } catch {
       throw new ConfigurationError(`Path could not be read: ${target}.`);
     }
@@ -254,9 +257,12 @@ export async function readAgentConfigs(
       throw new ConfigurationError(
         `Path is not a file or directory: ${target}.`,
       );
+    if (stats.isDirectory()) projectRoot = await validateScanRoot(target);
     files = stats.isFile()
       ? [target]
-      : await existing(PROJECT_CONFIG_FILES.map((name) => join(target, name)));
+      : await existing(
+          PROJECT_CONFIG_FILES.map((name) => join(projectRoot!, name)),
+        );
     if (!files.length && !options.includeUserConfigs)
       throw new ConfigurationError(
         `No MCP client config found in ${target}. Looked for ${PROJECT_CONFIG_FILES.join(', ')}. Pass a file with --config, or add --include-user-configs.`,
@@ -275,7 +281,13 @@ export async function readAgentConfigs(
   const seen = new Set<string>();
   const parsed: AgentConfigServer[][] = [];
   for (const file of configs) {
-    const map = serverMap(file, configValue(file, await readText(file)));
+    const map = serverMap(
+      file,
+      configValue(
+        file,
+        await readText(file, files.includes(file) ? projectRoot : undefined),
+      ),
+    );
     // Server names are labels, not credential field names. Guard each entry's
     // private fields before projecting any server, including later configs.
     for (const entry of Object.values(map)) guardSecrets(entry);

@@ -4,7 +4,10 @@ import https from 'node:https';
 import type { LookupFunction } from 'node:net';
 import { Readable } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
-import { pinnedCitationRequest } from './citation-network';
+import {
+  pinnedCitationRequest,
+  publicCitationAddress,
+} from './citation-network';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -17,7 +20,7 @@ it('connects only to the checked address without pooling and keeps the TLS/Host 
   const mocked = vi
     .spyOn(https, 'request')
     .mockReturnValue(request as unknown as ReturnType<typeof https.request>);
-  const url = new URL('https://source.example:8443/paper?version=2');
+  const url = new URL('https://source.example/paper?version=2');
   const address = { address: '93.184.216.34', family: 4 };
   const controller = new AbortController();
   const pending = pinnedCitationRequest(url, address, {
@@ -65,3 +68,37 @@ it('closes responses that cannot have a body instead of draining unbounded bytes
   expect(await (await pending).text()).toBe('');
   expect(destroy).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  '64:ff9b::169.254.169.254',
+  '64:ff9b::127.0.0.1',
+  '64:ff9b:1::1',
+  '64:ff9b:1:ffff::1',
+  '::ffff:0:127.0.0.1',
+  'fec0::1',
+  'feff::1',
+  '2002:a9fe:a9fe::1',
+  '2001::1',
+  '100::1',
+  '198.18.0.1',
+  '198.19.255.255',
+  '192.0.0.1',
+  '192.0.2.1',
+  '198.51.100.1',
+  '203.0.113.1',
+  '::ffff:198.18.0.1',
+  '::127.0.0.1',
+  '2001:db8::1',
+  'invalid',
+])('rejects reserved and transition address %s', (address) => {
+  expect(publicCitationAddress(address)).toBe(false);
+});
+
+it.each([
+  '93.184.216.34',
+  '8.8.8.8',
+  '2606:4700:4700::1111',
+  '::ffff:93.184.216.34',
+])('accepts a public DNS answer %s', (address) =>
+  expect(publicCitationAddress(address)).toBe(true),
+);

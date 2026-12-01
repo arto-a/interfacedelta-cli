@@ -1,6 +1,6 @@
 # Public source boundary
 
-This repository is an allowlisted export from the private canonical InterfaceDelta engineering repository. It contains the CLI and exactly the inspection, contract, shared and schema-compatibility source the CLI bundle is built from, with the tests whose imports stay inside that source (6 core tests stay private because they reach hosted code). It excludes hosted persistence, database schemas, monitoring, workers, deployments, customer data, and unrelated code.
+This repository is an allowlisted export from the private canonical InterfaceDelta engineering repository. It contains the CLI and exactly the inspection, contract, shared and schema-compatibility source the CLI bundle is built from, with the tests whose imports stay inside that source (7 core tests stay private because they reach hosted code). It excludes hosted persistence, database schemas, monitoring, workers, deployments, customer data, and unrelated code.
 
 ## Exported files
 
@@ -62,6 +62,7 @@ This repository is an allowlisted export from the private canonical InterfaceDel
 - `packages/cli/src/guard.test.ts`
 - `packages/cli/src/guard.ts`
 - `packages/cli/src/index.ts`
+- `packages/cli/src/io.test.ts`
 - `packages/cli/src/io.ts`
 - `packages/cli/src/likely-uses.test.ts`
 - `packages/cli/src/likely-uses.ts`
@@ -69,6 +70,7 @@ This repository is an allowlisted export from the private canonical InterfaceDel
 - `packages/cli/src/policy-export.ts`
 - `packages/cli/src/record-client.ts`
 - `packages/cli/src/run.ts`
+- `packages/cli/src/safe-fs.ts`
 - `packages/cli/src/sanitize.ts`
 - `packages/cli/src/sarif.ts`
 - `packages/cli/src/secrets.ts`
@@ -94,6 +96,7 @@ This repository is an allowlisted export from the private canonical InterfaceDel
 - `packages/common/src/display-text.ts`
 - `packages/common/src/monitored-page-privacy.test.ts`
 - `packages/common/src/monitored-page-privacy.ts`
+- `packages/common/src/outbound-policy.test.ts`
 - `packages/common/src/outbound-policy.ts`
 - `packages/common/src/target-scope.ts`
 - `packages/common/tsconfig.json`
@@ -110,6 +113,8 @@ This repository is an allowlisted export from the private canonical InterfaceDel
 - `packages/core/src/analyst/decision-rules.ts`
 - `packages/core/src/analyst/dependencies-document.ts`
 - `packages/core/src/analyst/rules.ts`
+- `packages/core/src/atlas/build-environment.ts`
+- `packages/core/src/atlas/mcp-skills-switch.ts`
 - `packages/core/src/core.ts`
 - `packages/core/src/developer-api/schemas/oas-3.1-schema.json`
 - `packages/core/src/discovery/acp.ts`
@@ -148,6 +153,7 @@ This repository is an allowlisted export from the private canonical InterfaceDel
 - `packages/core/src/mcp/passive-client.ts`
 - `packages/core/src/mcp/server-card.test.ts`
 - `packages/core/src/mcp/server-card.ts`
+- `packages/core/src/mcp/skills.ts`
 - `packages/core/src/mcp/sse.test.ts`
 - `packages/core/src/mcp/sse.ts`
 - `packages/core/src/openapi/observe.test.ts`

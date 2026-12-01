@@ -152,14 +152,27 @@ const fact = (v: unknown): unknown =>
     ? v
     : `${canonical(v).slice(0, LIMITS.factBytes - 24)}…[bounded]`;
 const annotationProjection = (v: unknown): unknown => {
-  if (Array.isArray(v)) return v.map(annotationProjection);
   if (!obj(v)) return undefined;
   return Object.fromEntries(
     Object.entries(v)
       .sort(([a], [b]) => a.localeCompare(b, 'en'))
       .flatMap(([key, value]) => {
         if (comparisonAnnotations.has(key)) return [[key, value]];
-        const nested = annotationProjection(value);
+        // Names in schema maps are data, even when named title or default.
+        // Only visit schema positions; enum/const values are not schemas.
+        const nested =
+          (key === 'properties' || key === '$defs') && obj(value)
+            ? Object.fromEntries(
+                Object.entries(value).flatMap(([name, child]) => {
+                  const projected = annotationProjection(child);
+                  return obj(projected) && Object.keys(projected).length
+                    ? [[name, projected]]
+                    : [];
+                }),
+              )
+            : key === 'items' || key === 'additionalProperties'
+              ? annotationProjection(value)
+              : undefined;
         return obj(nested) && Object.keys(nested).length ? [[key, nested]] : [];
       }),
   );
@@ -250,16 +263,26 @@ function project(input: unknown, comparison: boolean): Projection {
         add('LOCAL_REF_CYCLE', `${path}/$ref`, ref);
         return true;
       }
-      if (ref !== '#' && !ref.startsWith('#/')) {
-        add('LOCAL_REF_INVALID', `${path}/$ref`, ref);
-        return true;
-      }
       let target = root;
       try {
-        if (ref !== '#')
-          for (const part of ref.slice(2).split('/')) {
-            if (!obj(target) && !Array.isArray(target)) throw 0;
-            target = (target as Record<string, unknown>)[token(part)];
+        const pointer = decodeURIComponent(ref.slice(1));
+        if (pointer !== '' && !pointer.startsWith('/')) throw 0;
+        if (pointer !== '')
+          for (const part of pointer.slice(1).split('/')) {
+            const key = token(part);
+            if (Array.isArray(target)) {
+              if (
+                !/^(0|[1-9]\d*)$/.test(key) ||
+                !Number.isSafeInteger(Number(key)) ||
+                Number(key) >= target.length ||
+                !Object.hasOwn(target, key)
+              )
+                throw 0;
+              target = target[Number(key)];
+            } else {
+              if (!obj(target) || !Object.hasOwn(target, key)) throw 0;
+              target = target[key];
+            }
             if (target === undefined) throw 0;
           }
       } catch {
@@ -271,23 +294,37 @@ function project(input: unknown, comparison: boolean): Projection {
     let types: JT[] = [...ALL];
     if (typeof v.type === 'string') types = [v.type as JT];
     else if (Array.isArray(v.type)) types = [...new Set(v.type)].sort() as JT[];
-    if (types.some((t) => !ALL.includes(t))) {
+    if (
+      (v.type !== undefined &&
+        typeof v.type !== 'string' &&
+        !Array.isArray(v.type)) ||
+      !types.length ||
+      types.some((t) => !ALL.includes(t))
+    ) {
       add('INVALID_SCHEMA_SHAPE', `${path}/type`, 'unknown type');
       types = [...ALL];
     }
     let values: unknown[] | undefined;
     if (Object.hasOwn(v, 'const')) values = [v.const];
-    else if (Array.isArray(v.enum)) {
+    if (Array.isArray(v.enum)) {
       if (v.enum.length > LIMITS.enumValues)
         add(
           'SCHEMA_ANALYSIS_LIMIT_REACHED',
           `${path}/enum`,
           'enum limit reached',
         );
-      else
-        values = [
+      else {
+        const enumValues = [
           ...new Map(v.enum.map((x) => [canonical(x), x])).values(),
         ].sort((a, b) => canonical(a).localeCompare(canonical(b), 'en'));
+        values = values
+          ? values.filter((value) =>
+              enumValues.some((entry) => canonical(entry) === canonical(value)),
+            )
+          : enumValues;
+        if (!values.length)
+          add('INVALID_SCHEMA_SHAPE', `${path}/enum`, 'value set is empty');
+      }
     } else if (v.enum !== undefined)
       add('INVALID_SCHEMA_SHAPE', `${path}/enum`, 'enum must be array');
     const num = (key: string, natural = false) => {
@@ -308,13 +345,13 @@ function project(input: unknown, comparison: boolean): Projection {
       max = num('maximum'),
       xmax = num('exclusiveMaximum');
     const lower =
-      xmin !== undefined
+      xmin !== undefined && (min === undefined || xmin >= min)
         ? { value: xmin, exclusive: true }
         : min !== undefined
           ? { value: min, exclusive: false }
           : undefined;
     const upper =
-      xmax !== undefined
+      xmax !== undefined && (max === undefined || xmax <= max)
         ? { value: xmax, exclusive: true }
         : max !== undefined
           ? { value: max, exclusive: false }
@@ -484,9 +521,24 @@ const accepts = (n: Node, v: unknown): boolean => {
 };
 const effective = (n: Exclude<Node, boolean>, key: string) =>
   n.properties?.[key] ?? n.additionalProperties ?? true;
+const isTop = (node: Node): boolean =>
+  node === true ||
+  (node !== false &&
+    ALL.every((type) => node.types.includes(type)) &&
+    node.values === undefined &&
+    node.lower === undefined &&
+    node.upper === undefined &&
+    (node.minLength ?? 0) === 0 &&
+    node.maxLength === undefined &&
+    (node.minItems ?? 0) === 0 &&
+    node.maxItems === undefined &&
+    !node.required?.length &&
+    Object.values(node.properties ?? {}).every(isTop) &&
+    isTop(node.items ?? true) &&
+    isTop(node.additionalProperties ?? true));
 function subset(source: Node, target: Node): boolean {
-  if (source === false || target === true) return true;
-  if (source === true) return false;
+  if (source === false || target === true || isTop(target)) return true;
+  if (source === true) source = { types: [...ALL] };
   if (target === false) return false;
   if (source.values) return source.values.every((v) => accepts(target, v));
   if (target.values) return false;
@@ -539,7 +591,6 @@ function makeFindings(
   previous: Node,
   current: Node,
   direction: Direction,
-  status: Status,
   path = '$',
 ): Finding[] {
   const out: Finding[] = [];
@@ -552,7 +603,7 @@ function makeFindings(
       {
         direction,
         path,
-        reasonCode: compatible
+        reasonCode: subset(previous, current)
           ? 'PROPERTY_SCHEMA_RELAXED'
           : 'PROPERTY_SCHEMA_RESTRICTED',
         classification: compatible ? 'non_breaking' : 'breaking',
@@ -568,7 +619,7 @@ function makeFindings(
     before: unknown,
     after: unknown,
     explanation: string,
-    findingClassification = classification(status),
+    findingClassification: Classification,
   ) =>
     out.push({
       direction,
@@ -581,6 +632,15 @@ function makeFindings(
     });
   const pt = ts(previous),
     ct = ts(current);
+  const sourceTypes = direction === 'input' ? pt : ct;
+  const level = (forward: boolean, reverse: boolean): Classification =>
+    (direction === 'input' ? forward : reverse) ? 'non_breaking' : 'breaking';
+  const valuesSubset = (a: unknown[] | undefined, b: unknown[] | undefined) =>
+    !b ||
+    (!!a &&
+      a.every((value) =>
+        b.some((entry) => canonical(value) === canonical(entry)),
+      ));
   if (canonical([...pt]) !== canonical([...ct]))
     push(
       typeSubset(pt, ct) ? 'TYPE_SET_RELAXED' : 'TYPE_SET_RESTRICTED',
@@ -588,17 +648,21 @@ function makeFindings(
       previous.types,
       current.types,
       'The permitted JSON types changed.',
+      level(typeSubset(pt, ct), typeSubset(ct, pt)),
     );
   if (canonical(previous.values) !== canonical(current.values))
     push(
-      (previous.values?.length ?? Infinity) >
-        (current.values?.length ?? Infinity)
-        ? 'ENUM_NARROWED'
-        : 'ENUM_WIDENED',
+      valuesSubset(previous.values, current.values)
+        ? 'ENUM_WIDENED'
+        : 'ENUM_NARROWED',
       `${path}/enum`,
       previous.values ?? null,
       current.values ?? null,
       'The finite set of permitted values changed.',
+      level(
+        valuesSubset(previous.values, current.values),
+        valuesSubset(current.values, previous.values),
+      ),
     );
   const scalar = (
     a: number | undefined,
@@ -606,125 +670,186 @@ function makeFindings(
     up: ReasonCode,
     down: ReasonCode,
     p: string,
+    upper: boolean,
+    applies: boolean,
   ) => {
-    if (a !== b)
+    if (a !== b) {
+      const fallback = upper ? Infinity : 0;
+      const before = a ?? fallback;
+      const after = b ?? fallback;
       push(
-        (b ?? -Infinity) > (a ?? -Infinity) ? up : down,
+        after > before ? up : down,
         p,
         a ?? null,
         b ?? null,
         'The validation boundary changed.',
+        !applies
+          ? 'non_breaking'
+          : level(
+              upper ? before <= after : before >= after,
+              upper ? after <= before : after >= before,
+            ),
       );
+    }
   };
-  scalar(
-    previous.lower?.value,
-    current.lower?.value,
-    'LOWER_BOUND_RAISED',
-    'LOWER_BOUND_LOWERED',
-    `${path}/minimum`,
-  );
-  scalar(
-    previous.upper?.value,
-    current.upper?.value,
-    'UPPER_BOUND_RAISED',
-    'UPPER_BOUND_LOWERED',
-    `${path}/maximum`,
-  );
-  scalar(
-    previous.minLength,
-    current.minLength,
-    'MIN_LENGTH_RAISED',
-    'MIN_LENGTH_LOWERED',
-    `${path}/minLength`,
-  );
-  scalar(
-    previous.maxLength,
-    current.maxLength,
-    'MAX_LENGTH_RAISED',
-    'MAX_LENGTH_LOWERED',
-    `${path}/maxLength`,
-  );
-  scalar(
-    previous.minItems,
-    current.minItems,
-    'MIN_ITEMS_RAISED',
-    'MIN_ITEMS_LOWERED',
-    `${path}/minItems`,
-  );
-  scalar(
-    previous.maxItems,
-    current.maxItems,
-    'MAX_ITEMS_RAISED',
-    'MAX_ITEMS_LOWERED',
-    `${path}/maxItems`,
-  );
-  const pr = new Set(previous.required ?? []),
-    cr = new Set(current.required ?? []);
-  for (const key of [...new Set([...pr, ...cr])].sort())
-    if (pr.has(key) !== cr.has(key))
+  const bound = (
+    a: Bound | undefined,
+    b: Bound | undefined,
+    upper: boolean,
+  ) => {
+    if (canonical(a) === canonical(b)) return;
+    const ok = upper ? upperOk : lowerOk;
+    const widened = ok(a, b);
+    const exclusive = a?.exclusive || b?.exclusive;
+    push(
+      upper
+        ? widened
+          ? 'UPPER_BOUND_RAISED'
+          : 'UPPER_BOUND_LOWERED'
+        : widened
+          ? 'LOWER_BOUND_LOWERED'
+          : 'LOWER_BOUND_RAISED',
+      `${path}/${upper ? 'maximum' : 'minimum'}`,
+      exclusive ? (a ?? null) : (a?.value ?? null),
+      exclusive ? (b ?? null) : (b?.value ?? null),
+      'The validation boundary changed.',
+      [...sourceTypes].some((type) => type === 'number' || type === 'integer')
+        ? level(widened, ok(b, a))
+        : 'non_breaking',
+    );
+  };
+  if (
+    pt.has('number') ||
+    pt.has('integer') ||
+    ct.has('number') ||
+    ct.has('integer')
+  ) {
+    bound(previous.lower, current.lower, false);
+    bound(previous.upper, current.upper, true);
+  }
+  if (pt.has('string') || ct.has('string')) {
+    scalar(
+      previous.minLength,
+      current.minLength,
+      'MIN_LENGTH_RAISED',
+      'MIN_LENGTH_LOWERED',
+      `${path}/minLength`,
+      false,
+      sourceTypes.has('string'),
+    );
+    scalar(
+      previous.maxLength,
+      current.maxLength,
+      'MAX_LENGTH_RAISED',
+      'MAX_LENGTH_LOWERED',
+      `${path}/maxLength`,
+      true,
+      sourceTypes.has('string'),
+    );
+  }
+  if (pt.has('array') || ct.has('array')) {
+    scalar(
+      previous.minItems,
+      current.minItems,
+      'MIN_ITEMS_RAISED',
+      'MIN_ITEMS_LOWERED',
+      `${path}/minItems`,
+      false,
+      sourceTypes.has('array'),
+    );
+    scalar(
+      previous.maxItems,
+      current.maxItems,
+      'MAX_ITEMS_RAISED',
+      'MAX_ITEMS_LOWERED',
+      `${path}/maxItems`,
+      true,
+      sourceTypes.has('array'),
+    );
+  }
+  if (pt.has('object') || ct.has('object')) {
+    const pr = new Set(previous.required ?? []),
+      cr = new Set(current.required ?? []);
+    for (const key of [...new Set([...pr, ...cr])].sort())
+      if (pr.has(key) !== cr.has(key))
+        push(
+          cr.has(key) ? 'REQUIRED_PROPERTY_ADDED' : 'REQUIRED_PROPERTY_REMOVED',
+          `${path}/properties/${esc(key)}`,
+          pr.has(key) ? 'required' : 'optional',
+          cr.has(key) ? 'required' : 'optional',
+          cr.has(key)
+            ? 'A value previously allowed to omit this property may now be rejected.'
+            : 'The property is no longer required.',
+          sourceTypes.has('object') &&
+            (direction === 'input' ? cr.has(key) : !cr.has(key))
+            ? 'breaking'
+            : 'non_breaking',
+        );
+    if (
+      canonical(previous.additionalProperties ?? true) !==
+      canonical(current.additionalProperties ?? true)
+    )
       push(
-        cr.has(key) ? 'REQUIRED_PROPERTY_ADDED' : 'REQUIRED_PROPERTY_REMOVED',
-        `${path}/properties/${esc(key)}`,
-        pr.has(key) ? 'required' : 'optional',
-        cr.has(key) ? 'required' : 'optional',
-        cr.has(key)
-          ? 'A value previously allowed to omit this property may now be rejected.'
-          : 'The property is no longer required.',
-        (direction === 'input' ? cr.has(key) : !cr.has(key))
-          ? 'breaking'
+        subset(
+          previous.additionalProperties ?? true,
+          current.additionalProperties ?? true,
+        )
+          ? 'ADDITIONAL_PROPERTIES_RELAXED'
+          : 'ADDITIONAL_PROPERTIES_RESTRICTED',
+        `${path}/additionalProperties`,
+        previous.additionalProperties ?? true,
+        current.additionalProperties ?? true,
+        'The undeclared-property policy changed.',
+        sourceTypes.has('object')
+          ? level(
+              subset(
+                previous.additionalProperties ?? true,
+                current.additionalProperties ?? true,
+              ),
+              subset(
+                current.additionalProperties ?? true,
+                previous.additionalProperties ?? true,
+              ),
+            )
           : 'non_breaking',
       );
+    for (const key of [
+      ...new Set([
+        ...Object.keys(previous.properties ?? {}),
+        ...Object.keys(current.properties ?? {}),
+      ]),
+    ].sort())
+      if (
+        canonical(effective(previous, key)) !==
+        canonical(effective(current, key))
+      )
+        out.push(
+          ...makeFindings(
+            effective(previous, key),
+            effective(current, key),
+            direction,
+            `${path}/properties/${esc(key)}`,
+          ).map((finding) =>
+            sourceTypes.has('object')
+              ? finding
+              : { ...finding, classification: 'non_breaking' as const },
+          ),
+        );
+  }
   if (
-    canonical(previous.additionalProperties ?? true) !==
-    canonical(current.additionalProperties ?? true)
+    (pt.has('array') || ct.has('array')) &&
+    canonical(previous.items ?? true) !== canonical(current.items ?? true)
   )
-    push(
-      current.additionalProperties === false
-        ? 'ADDITIONAL_PROPERTIES_RESTRICTED'
-        : 'ADDITIONAL_PROPERTIES_RELAXED',
-      `${path}/additionalProperties`,
-      previous.additionalProperties ?? true,
-      current.additionalProperties ?? true,
-      'The undeclared-property policy changed.',
-    );
-  for (const key of [
-    ...new Set([
-      ...Object.keys(previous.properties ?? {}),
-      ...Object.keys(current.properties ?? {}),
-    ]),
-  ].sort())
-    if (
-      canonical(effective(previous, key)) !== canonical(effective(current, key))
-    )
-      out.push(
-        ...makeFindings(
-          effective(previous, key),
-          effective(current, key),
-          direction,
-          (
-            direction === 'input'
-              ? subset(effective(previous, key), effective(current, key))
-              : subset(effective(current, key), effective(previous, key))
-          )
-            ? 'compatible'
-            : 'breaking',
-          `${path}/properties/${esc(key)}`,
-        ),
-      );
-  if (canonical(previous.items ?? true) !== canonical(current.items ?? true))
     out.push(
       ...makeFindings(
         previous.items ?? true,
         current.items ?? true,
         direction,
-        (
-          direction === 'input'
-            ? subset(previous.items ?? true, current.items ?? true)
-            : subset(current.items ?? true, previous.items ?? true)
-        )
-          ? 'compatible'
-          : 'breaking',
         `${path}/items`,
+      ).map((finding) =>
+        sourceTypes.has('array')
+          ? finding
+          : { ...finding, classification: 'non_breaking' as const },
       ),
     );
   return out;
@@ -836,7 +961,6 @@ export function analyzeSchemaCompatibility({
     previousProjection.schema,
     currentProjection.schema,
     direction,
-    status,
   );
   if (!findings.length)
     findings = [
